@@ -2,6 +2,7 @@ import os
 import subprocess
 import glob
 import hashlib
+import json
 import shutil
 import datetime
 from openpilot.common.basedir import BASEDIR
@@ -132,7 +133,7 @@ def verify_mappy_before_install(apk_path):
     print("MAPPY pre-install integrity check FAILED: got %s, want %s" % (digest, MAPPY_SHA256), flush=True)
   return ok
 
-def verify_mappy_installed():
+def verify_mappy_installed(cache=None):
   # Stage 2: after pm install, re-hash the APK file(s) the device reports via
   # `pm path`. Only the installed bytes are trusted; there is NO fallback to
   # the repo hash. If none of the reported paths can be read, the stage FAILS.
@@ -152,7 +153,7 @@ def verify_mappy_installed():
     return False
   for path in paths:
     try:
-      digest = _sha256_file(path)
+      digest = _cached_hash(path, "sha256", cache) if cache is not None else _sha256_file(path)
     except Exception as e:
       _apk_diag("MAPPY verify-AFTER: cannot read installed %s: %s" % (path, e))
       continue
@@ -190,9 +191,53 @@ def verify_mappy_permissions():
     print("MAPPY permission read-back FAILED, missing: %s" % ",".join(missing), flush=True)
   return ok
 
+# Boot-time hash cache (2026-11-25 heat audit): update_apks() used to SHA1
+# every repo APK AND its installed copy (~240MB of reads + hashing) on EVERY
+# boot, and verify_mappy_installed() re-SHA256'd the installed Mappy again.
+# A cached digest is reused only while the file's size AND mtime_ns are
+# unchanged, so any real change (pm install, git checkout, corrupted file
+# replaced) re-hashes. Keyed by path; one entry per path.
+_HASH_CACHE_PATH = "/data/params/eon_apk_hash_cache.json"
+
+def _load_hash_cache():
+  try:
+    with open(_HASH_CACHE_PATH) as f:
+      c = json.load(f)
+    return c if isinstance(c, dict) else {}
+  except Exception:
+    return {}
+
+def _save_hash_cache(cache):
+  try:
+    tmp = _HASH_CACHE_PATH + ".tmp"
+    with open(tmp, "w") as f:
+      json.dump(cache, f)
+    os.replace(tmp, _HASH_CACHE_PATH)
+  except Exception:
+    pass
+
+def _cached_hash(path, algo, cache):
+  # Same digests as hashlib.sha1(open(path,'rb').read()) / _sha256_file(),
+  # but streamed and re-validated against stat. Raises on unreadable file
+  # (callers already handle that).
+  st = os.stat(path)
+  ent = cache.get(path)
+  if not isinstance(ent, dict) or ent.get("size") != st.st_size or \
+     ent.get("mtime_ns") != st.st_mtime_ns:
+    ent = {"size": st.st_size, "mtime_ns": st.st_mtime_ns}
+    cache[path] = ent
+  if not ent.get(algo):
+    h = hashlib.new(algo)
+    with open(path, 'rb') as f:
+      for chunk in iter(lambda: f.read(1 << 20), b""):
+        h.update(chunk)
+    ent[algo] = h.hexdigest()
+  return ent[algo]
+
 def update_apks():
   # install apks
   installed = get_installed_apks()
+  cache = _load_hash_cache()
 
   install_apks = glob.glob(os.path.join(BASEDIR, "apk/*.apk"))
   _apk_diag("update_apks start, apks: %s" % str(install_apks))
@@ -209,11 +254,11 @@ def update_apks():
     if not os.path.exists(apk_path):
       continue
 
-    h1 = hashlib.sha1(open(apk_path, 'rb').read()).hexdigest()
+    h1 = _cached_hash(apk_path, "sha1", cache)
     h2 = None
     if installed[app] is not None:
       try:
-        h2 = hashlib.sha1(open(installed[app], 'rb').read()).hexdigest()
+        h2 = _cached_hash(installed[app], "sha1", cache)
       except Exception as e:
         _apk_diag("cannot read installed apk %s: %s (will reinstall)" % (installed[app], e))
         h2 = None
@@ -241,17 +286,19 @@ def update_apks():
       else:
         _apk_diag("APK install OK: " + apk_path)
         if app == MAPPY_PKG:
-          mappy_ok = verify_mappy_installed()
+          mappy_ok = verify_mappy_installed(cache)
     else:
       _apk_diag("APK already current: " + apk_path)
       if app == MAPPY_PKG:
-        mappy_ok = verify_mappy_installed()
+        mappy_ok = verify_mappy_installed(cache)
 
   if mappy_ok:
     grant_mappy_permissions()
     _apk_diag("mappy permissions granted")
     perms_ok = verify_mappy_permissions()
     _apk_diag("mappy perms stage: %s" % ("PASS" if perms_ok else "FAIL"))
+
+  _save_hash_cache(cache)
 
 def pm_apply_packages(cmd):
   for p in android_packages:

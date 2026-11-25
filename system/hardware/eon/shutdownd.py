@@ -28,7 +28,10 @@ def main():
         cloudlog.error('shutdown false positive')
         break
 
-    time.sleep(0.1)
+    # 2026-11-25 heat audit: this read pulls the whole ~1MB /dev/__properties__
+    # blob; at 10Hz it was 10MB/s of pure polling I/O onroad. 1Hz still catches
+    # sys.shutdown.requested well before the 120s grace below matters.
+    time.sleep(1.0)
 
 if __name__ == "__main__":
   main()

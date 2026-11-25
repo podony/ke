@@ -351,8 +351,14 @@ function two_init {
 
   # *** set up governors ***
 
+  # 2026-11-25 heat audit: forcing "performance" pins DDR/memlat/GPU clocks
+  # at max (comma's own comment below: +50mW offroad, +500mW onroad).
+  # REVERTED to the kernel/Android defaults (scaling / thermal-aware
+  # governors) to cut EON heat. The m4m max_freq CAP below is kept - it
+  # lowers the ceiling instead of pinning it. Uncomment the governor lines
+  # if on-road testing shows camera/modeld bandwidth stalls.
   # +50mW offroad, +500mW onroad for 30% more RAM bandwidth
-  echo "performance" > /sys/class/devfreq/soc:qcom,cpubw/governor
+  #echo "performance" > /sys/class/devfreq/soc:qcom,cpubw/governor
   # available freq:
   # 192000000 307200000 384000000 441600000 537600000 614400000 691200000
   # 768000000 844800000 902400000 979200000 "1056000000" 1132800000
@@ -362,14 +368,14 @@ function two_init {
   else
     echo 1056000 > /sys/class/devfreq/soc:qcom,m4m/max_freq
   fi
-  echo "performance" > /sys/class/devfreq/soc:qcom,m4m/governor
+  #echo "performance" > /sys/class/devfreq/soc:qcom,m4m/governor
 
   # unclear if these help, but they don't seem to hurt
-  echo "performance" > /sys/class/devfreq/soc:qcom,memlat-cpu0/governor
-  echo "performance" > /sys/class/devfreq/soc:qcom,memlat-cpu2/governor
+  #echo "performance" > /sys/class/devfreq/soc:qcom,memlat-cpu0/governor
+  #echo "performance" > /sys/class/devfreq/soc:qcom,memlat-cpu2/governor
 
   # GPU
-  echo "performance" > /sys/class/devfreq/b00000.qcom,kgsl-3d0/governor
+  #echo "performance" > /sys/class/devfreq/b00000.qcom,kgsl-3d0/governor
 
   # /sys/class/devfreq/soc:qcom,mincpubw is the only one left at "powersave"
   # it seems to gain nothing but a wasted 500mW

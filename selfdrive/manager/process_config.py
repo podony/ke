@@ -96,7 +96,11 @@ procs = [
   # PythonProcess("webjoystick", "tools.bodyteleop.web", onroad=False, callback=notcar),
 
   # EON only
-  PythonProcess("rtshield", "selfdrive.rtshield", only_onroad, enabled=EON),
+  # rtshield DISABLED (2026-11-25 heat audit, lever #1): a SCHED_FIFO
+  # sleep(1us) busy-wake pinned to big core 3 - a permanent big-core burn
+  # while onroad. Upstream only runs it on TICI. Re-enable (enabled=EON)
+  # only if on-road testing shows controls jitter without it.
+  PythonProcess("rtshield", "selfdrive.rtshield", only_onroad, enabled=False),
   PythonProcess("shutdownd", "system.hardware.eon.shutdownd", only_onroad, enabled=EON),
   PythonProcess("androidd", "system.hardware.eon.androidd", always_run, enabled=EON),
 
