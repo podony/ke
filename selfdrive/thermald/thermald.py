@@ -106,10 +106,13 @@ def hw_state_thread(end_event, hw_queue):
   modem_configured = False
   modem_restarted = False
   modem_missing_count = 0
+  network_info = None
 
   while not end_event.is_set():
-    # these are expensive calls. update every 10s
-    if (count % int(10. / DT_TRML)) == 0:
+    # these are expensive calls (service call / dumpsys / getprop subprocess
+    # forks). 30s instead of 10s: network state changes slowly and on EON
+    # every cycle burned subprocess CPU/heat for data the UI barely shows.
+    if (count % int(30. / DT_TRML)) == 0:
       try:
         network_type = HARDWARE.get_network_type()
         modem_temps = HARDWARE.get_modem_temperatures()
@@ -136,9 +139,15 @@ def hw_state_thread(end_event, hw_queue):
 
         tx, rx = HARDWARE.get_modem_data_usage()
 
+        # get_network_info() opens a serial AT to the modem + 3 getprop forks:
+        # only meaningful with a cellular connection. Cache it otherwise;
+        # downstream publishes networkInfo only when not None (see :267).
+        if network_info is None or network_type not in (NetworkType.none, NetworkType.wifi):
+          network_info = HARDWARE.get_network_info()
+
         hw_state = HardwareState(
           network_type=network_type,
-          network_info=HARDWARE.get_network_info(),
+          network_info=network_info,
           network_strength=HARDWARE.get_network_strength(network_type),
           network_stats={'wwanTx': tx, 'wwanRx': rx},
           network_metered=HARDWARE.get_network_metered(network_type),
@@ -152,7 +161,10 @@ def hw_state_thread(end_event, hw_queue):
           pass
 
         # TODO: remove this once the config is in AGNOS
-        if not modem_configured and len(HARDWARE.get_sim_info().get('sim_id', '')) > 0:
+        # get_sim_info() is 2 service_call + 3 getprop subprocess forks: only
+        # worth doing when there is actually a cellular connection.
+        if not modem_configured and network_type not in (NetworkType.none, NetworkType.wifi) \
+           and len(HARDWARE.get_sim_info().get('sim_id', '')) > 0:
           cloudlog.warning("configuring modem")
           HARDWARE.configure_modem()
           modem_configured = True
