@@ -21,12 +21,21 @@
 FLAT=/data/params
 D=$FLAT/d
 
+# Lifecycle flags must NOT cross stores. manager clears them in its own store
+# (CLEAR_ON_MANAGER_START); if the other store still holds them, this sync
+# resurrects them within seconds and manager acts on them again. Observed
+# 2026-11-25: stale DoReboot=1 in d/ revived after every manager clear ->
+# HARDWARE.reboot() loop on every boot. Space-delimited exclusion list.
+EXCLUDE=" DoReboot DoShutdown DoUninstall dp_reset_conf LastManagerExitReason "
+
 sync_once() {
   [ -d "$D" ] || mkdir -p "$D" 2>/dev/null || return 0
   # d/ -> flat (UI switch toggles, UI-written params -> Python readers)
   for f in "$D"/*; do
     [ -f "$f" ] || continue
-    b="$FLAT/$(basename "$f")"
+    n="$(basename "$f")"
+    case "$EXCLUDE" in *" $n "*) continue ;; esac
+    b="$FLAT/$n"
     if [ ! -f "$b" ] || [ "$f" -nt "$b" ]; then
       cp -f "$f" "$b" 2>/dev/null
     fi
@@ -34,7 +43,9 @@ sync_once() {
   # flat -> d/ (manager-written params, dp_car_list -> UI readers)
   for f in "$FLAT"/*; do
     [ -f "$f" ] || continue   # skips the d/ directory itself
-    d="$D/$(basename "$f")"
+    n="$(basename "$f")"
+    case "$EXCLUDE" in *" $n "*) continue ;; esac
+    d="$D/$n"
     if [ ! -f "$d" ] || [ "$f" -nt "$d" ]; then
       cp -f "$f" "$d" 2>/dev/null
     fi

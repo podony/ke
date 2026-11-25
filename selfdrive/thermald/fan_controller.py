@@ -12,7 +12,7 @@ from openpilot.selfdrive.controls.lib.pid import PIDController
 
 class BaseFanController(ABC):
   @abstractmethod
-  def update(self, cur_temp: float, ignition: bool) -> int:
+  def update(self, cur_temp: float, ignition: bool, max_cpu_load: float = 0.0) -> int:
     pass
 
 
@@ -24,7 +24,7 @@ class TiciFanController(BaseFanController):
     self.last_ignition = False
     self.controller = PIDController(k_p=0, k_i=4e-3, k_f=1, rate=(1 / DT_TRML))
 
-  def update(self, cur_temp: float, ignition: bool) -> int:
+  def update(self, cur_temp: float, ignition: bool, max_cpu_load: float = 0.0) -> int:
     self.controller.neg_limit = -(100 if ignition else 30)
     self.controller.pos_limit = -(30 if ignition else 0)
 
@@ -42,11 +42,16 @@ class TiciFanController(BaseFanController):
 
 class EonFanController(BaseFanController):
   # Temp thresholds to control fan speed - high hysteresis
-  TEMP_THRS_H = [50., 65., 80., 10000]
+  # (lowered from upstream 50/65/80: battery-less build, quality fan - cool early)
+  TEMP_THRS_H = [45., 60., 75., 10000]
   # Temp thresholds to control fan speed - low hysteresis
-  TEMP_THRS_L = [42.5, 57.5, 72.5, 10000]
+  TEMP_THRS_L = [40., 55., 70., 10000]
   # Fan speed options
   FAN_SPEEDS = [0, 16384, 32768, 65535]
+  # Max per-core CPU usage (%) that counts as "under load" -> fan goes to MAX.
+  # The installed fan is an expensive quality unit: no reason to save it,
+  # cooling headroom beats throttling/heat stress on the battery-less device.
+  LOAD_MAX_FAN_PCT = 40.0
 
   def __init__(self) -> None:
     super().__init__()
@@ -54,6 +59,7 @@ class EonFanController(BaseFanController):
     cloudlog.info("Setting up EON fan handler")
 
     self.fan_speed = -1
+    self.i2c_failed = False
     self.setup_eon_fan()
 
   def setup_eon_fan(self) -> None:
@@ -81,15 +87,31 @@ class EonFanController(BaseFanController):
           bus.write_i2c_block_data(0x3d, 0, [i])
         except OSError:
           # tusb320
-          if val == 0:
-            bus.write_i2c_block_data(0x67, 0xa, [0])
-          else:
-            bus.write_i2c_block_data(0x67, 0xa, [0x20])
-            bus.write_i2c_block_data(0x67, 0x8, [(val - 1) << 6])
+          try:
+            if val == 0:
+              bus.write_i2c_block_data(0x67, 0xa, [0])
+            else:
+              bus.write_i2c_block_data(0x67, 0xa, [0x20])
+              bus.write_i2c_block_data(0x67, 0x8, [(val - 1) << 6])
+          except OSError:
+            # no fan controller chip on the bus: never crash thermald over the
+            # fan, log once and leave the speed unchanged
+            bus.close()
+            if not self.i2c_failed:
+              self.i2c_failed = True
+              cloudlog.exception("EON fan I2C write failed - fan control disabled")
+            return
       bus.close()
       self.fan_speed = speed
 
-  def update(self, max_cpu_temp: float, ignition: bool) -> int:
+  def update(self, max_cpu_temp: float, ignition: bool, max_cpu_load: float = 0.0) -> int:
+    # Under load (onroad/ignition or sustained high CPU): fan to MAX.
+    # Expensive fan, battery-less device - cool hard, no fan-saving concerns.
+    if ignition or max_cpu_load >= self.LOAD_MAX_FAN_PCT:
+      if self.fan_speed != self.FAN_SPEEDS[-1]:
+        self.set_eon_fan(self.FAN_SPEEDS[-1])
+      return self.fan_speed
+
     new_speed_h = next(speed for speed, temp_h in zip(self.FAN_SPEEDS, self.TEMP_THRS_H) if temp_h > max_cpu_temp)
     new_speed_l = next(speed for speed, temp_l in zip(self.FAN_SPEEDS, self.TEMP_THRS_L) if temp_l > max_cpu_temp)
 
@@ -105,7 +127,7 @@ class UnoFanController(BaseFanController):
     super().__init__()
     cloudlog.info("Setting up UNO fan handler")
 
-  def update(self, max_cpu_temp: float, ignition: bool) -> int:
+  def update(self, max_cpu_temp: float, ignition: bool, max_cpu_load: float = 0.0) -> int:
     new_speed = int(interp(max_cpu_temp, [40.0, 80.0], [0, 80]))
 
     if not ignition:

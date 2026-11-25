@@ -638,28 +638,66 @@ function launch {
     tici_init
   fi
 
-  # EON: rebuild params_pyx.so with the dp_cam_decel keys (bionic-linked).
-  # Non-fatal: the committed bionic .so (from 2225) keeps the device bootable
-  # even if the rebuild is skipped (no Cython/g++ or build error).
+  # EON: params_pyx.so must be bionic-linked and carry the dp_cam_decel keys.
+  # The committed .so (from 2225) already satisfies this, so the full
+  # Cython+g++ rebuild is now the EXCEPTION, not the rule: a minutes-long
+  # 4-core compile on every boot was the single biggest load/heat source on
+  # the battery-less device. Verify the existing .so first (import + key
+  # check, ~1s); rebuild only when it is missing, older than its sources,
+  # or fails verification. nice -n 19 keeps the rest of the boot responsive
+  # in the rare rebuild case.
   #
   # CRITICAL: a FAILED rebuild must not leave a half-written .so behind, or
   # every python process that imports openpilot.common.params dies with a
   # .so import error and the whole UI looks broken (empty car list, empty
   # ssh keys param, missing menus). Back up the working .so first and restore
   # it if the rebuild does not end with SUCCESS.
+  #
+  # NOTE: the SUCCESS check runs against a PER-BOOT log (/tmp), not the
+  # append-only /data/params log - an old SUCCESS line used to mask a fresh
+  # FAILED build.
   if [ -f /EON ] && [ -f "$DIR/build_params_pyx.sh" ]; then
-    if [ -f "$DIR/common/params_pyx.so" ]; then
-      cp -f "$DIR/common/params_pyx.so" /data/params/params_pyx.so.bak
+    BUILD_LOG=/tmp/eon_params_build_once.log
+    : > "$BUILD_LOG"
+    NEEDS_BUILD=0
+    if [ ! -f "$DIR/common/params_pyx.so" ]; then
+      echo "params_pyx.so missing - building" >> "$BUILD_LOG"
+      NEEDS_BUILD=1
+    elif [ "$DIR/common/params_pyx.pyx" -nt "$DIR/common/params_pyx.so" ] || \
+         [ "$DIR/common/params_pyx.cpp" -nt "$DIR/common/params_pyx.so" ] || \
+         [ "$DIR/common/params_min.cc" -nt "$DIR/common/params_pyx.so" ]; then
+      echo "params_pyx sources newer than .so - building" >> "$BUILD_LOG"
+      NEEDS_BUILD=1
+    elif ! ( cd "$DIR" && nice -n 19 python -c "
+import sys; sys.path.insert(0, '$DIR')
+from common.params_pyx import Params
+p = Params()
+for k in ['dp_car_list','dp_cam_decel','dp_cam_decel_mode','dp_cam_decel_start',
+          'dp_cam_decel_end','dp_cam_decel_bump_dist','dp_cam_decel_bump_speed',
+          'dp_curve_decel','dp_curve_decel_curv_factor',
+          'dp_cam_decel_safety_factor']:
+    assert p.check_key(k), 'MISSING: ' + k
+" ) >> "$BUILD_LOG" 2>&1; then
+      echo "params_pyx.so failed verification - building" >> "$BUILD_LOG"
+      NEEDS_BUILD=1
     fi
-    ( cd "$DIR" && bash build_params_pyx.sh ) >> /data/params/eon_params_build.log 2>&1
-    if grep -q "^SUCCESS$" /data/params/eon_params_build.log 2>/dev/null; then
-      echo "params_pyx rebuild OK" >> /data/params/eon_params_build.log
-    else
-      echo "params_pyx rebuild FAILED - restoring previous .so" >> /data/params/eon_params_build.log
-      if [ -f /data/params/params_pyx.so.bak ]; then
-        cp -f /data/params/params_pyx.so.bak "$DIR/common/params_pyx.so"
+    if [ "$NEEDS_BUILD" -eq 1 ]; then
+      if [ -f "$DIR/common/params_pyx.so" ]; then
+        cp -f "$DIR/common/params_pyx.so" /data/params/params_pyx.so.bak
       fi
+      ( cd "$DIR" && nice -n 19 bash build_params_pyx.sh ) >> "$BUILD_LOG" 2>&1
+      if grep -q "^SUCCESS$" "$BUILD_LOG" 2>/dev/null; then
+        echo "params_pyx rebuild OK" >> "$BUILD_LOG"
+      else
+        echo "params_pyx rebuild FAILED - restoring previous .so" >> "$BUILD_LOG"
+        if [ -f /data/params/params_pyx.so.bak ]; then
+          cp -f /data/params/params_pyx.so.bak "$DIR/common/params_pyx.so"
+        fi
+      fi
+    else
+      echo "params_pyx.so verified good - rebuild skipped (load/heat optimization)" >> "$BUILD_LOG"
     fi
+    cat "$BUILD_LOG" >> /data/params/eon_params_build.log
   fi
 
   # EON diagnostics: keep car-list import failures visible
