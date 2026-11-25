@@ -41,8 +41,42 @@ function serve_eon_logs {
   ( cd "$servedir" && python3 -m http.server 8099 >/dev/null 2>&1 ) &
 }
 
+# Onboarding gate guarantee (EON): thermald NEVER goes onroad unless
+#   HasAcceptedTerms == terms_version ("2") AND
+#   CompletedTrainingVersion == training_version ("0.2.0") or Passive
+# (selfdrive/thermald/thermald.py startup_conditions). While the gate is
+# closed IsOnroad stays 0 forever: camerad/controlsd/modeld never start and
+# the UI sits on the initial "waiting" screen even with panda + ignition OK.
+# A /data/params wipe (device reset) recreates these as the manager defaults
+# "0"/"0", and the training wizard that normally sets them is only reachable
+# onroad -> circular lockout (this is what bricked onroad after the
+# 2026-11-13 reset; ke-2225-era devices still had the accepted values).
+# This fork has no stock Passive=1 default, so guarantee the accepted values
+# on EVERY boot (idempotent: only rewrites mismatched values, old value is
+# logged). Both stores are written: Python reads flat /data/params/<key>,
+# the prebuilt C++ UI reads /data/params/d/<key>. Bytes must match
+# system/version.py exactly (no trailing newline).
+function ensure_onboard_gate {
+  mkdir -p /data/params/d 2>/dev/null
+  fix_gate_param() {
+    local key="$1" want="$2" cur=""
+    for base in /data/params/d /data/params; do
+      cur=$(cat "$base/$key" 2>/dev/null)
+      if [ "$cur" != "$want" ]; then
+        printf '%s' "$want" > "$base/$key" 2>/dev/null && \
+          echo "$(date) onboard-gate: $key '$cur' -> '$want' ($base)" >> /data/params/eon_onboard_gate.txt
+      fi
+    done
+  }
+  fix_gate_param HasAcceptedTerms 2
+  fix_gate_param CompletedTrainingVersion 0.2.0
+}
+
 function two_init {
   fix_openpilot_symlinks "$BASEDIR"
+
+  # open the thermald onroad gate before manager starts (see above)
+  ensure_onboard_gate
 
   # Upload diagnostic logs to GitHub logs/ branch (non-fatal)
   upload_eon_logs &
