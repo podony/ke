@@ -255,10 +255,11 @@ def thermald_thread(end_event, hw_queue) -> None:
         cloudlog.error("panda timed out onroad")
 
     # EON: the phone's own fan is driven over I2C (TUSB320 @0x67), independent
-    # of the panda. Battery-less builds have no battery-side protections and
-    # bench testing runs without a panda, so set the fan controller up at
-    # startup regardless of panda presence. (TICI/Uno keep their panda-driven
-    # fan paths above.)
+    # of the panda. Set the fan controller up at startup regardless of panda
+    # presence so the fan runs even on the battery-less bench (no panda).
+    # EonFanController is hard-wired to ALWAYS-MAX (2026-11-26): this device's
+    # thermal zones read 0, so any temp-driven policy would write "fan off".
+    # (TICI/Uno keep their panda-driven fan paths above.)
     if fan_controller is None and not TICI:
       fan_controller = EonFanController()
 
@@ -300,8 +301,7 @@ def thermald_thread(end_event, hw_queue) -> None:
     msg.deviceState.maxTempC = all_comp_temp
 
     if fan_controller is not None:
-      msg.deviceState.fanSpeedPercentDesired = fan_controller.update(all_comp_temp, onroad_conditions["ignition"],
-                                                                      max(msg.deviceState.cpuUsagePercent, default=0))
+      msg.deviceState.fanSpeedPercentDesired = fan_controller.update(all_comp_temp, onroad_conditions["ignition"])
 
     is_offroad_for_5_min = (started_ts is None) and ((not started_seen) or (off_ts is None) or (time.monotonic() - off_ts > 60 * 5))
     if is_offroad_for_5_min and offroad_comp_temp > OFFROAD_DANGER_TEMP:
