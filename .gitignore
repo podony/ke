@@ -106,3 +106,7 @@ selfdrive/legacy_modeld/thneed/compile
 third_party/acados/lib
 # lang files
 *.po~
+
+# scons on-device build artifacts (SConstruct)
+common/params_pyx.cpp
+common/params_pyx.verified
