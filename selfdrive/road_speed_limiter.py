@@ -11,7 +11,7 @@ import cereal.messaging as messaging
 from openpilot.common.numpy_fast import clip
 from openpilot.common.realtime import sec_since_boot
 from openpilot.common.conversions import Conversions as CV
-from openpilot.common.params import Params
+from openpilot.common.params import Params, dp_float
 
 try:
   import fcntl
@@ -285,11 +285,13 @@ class RoadSpeedLimiter:
 
     params = Params()
     # boltpilot option defaults (apilot.json "감속제어")
-    self.autoNaviSpeedCtrlStart = float(params.get("dp_cam_decel_start", encoding="utf-8") or "18")
-    self.autoNaviSpeedCtrlEnd = float(params.get("dp_cam_decel_end", encoding="utf-8") or "6")
-    self.autoNaviSpeedBumpDist = float(params.get("dp_cam_decel_bump_dist", encoding="utf-8") or "10")
-    self.autoNaviSpeedBumpSpeed = float(params.get("dp_cam_decel_bump_speed", encoding="utf-8") or "30")
-    self.autoNaviSpeedSafetyFactor = float(params.get("dp_cam_decel_safety_factor", encoding="utf-8") or "1.05")
+    # dp_float: unknown key raises UnknownKeyName, empty value returns None ->
+    # either used to kill this process (and controlsd via get_road_speed_limiter).
+    self.autoNaviSpeedCtrlStart = dp_float(params, "dp_cam_decel_start", 18.0)
+    self.autoNaviSpeedCtrlEnd = dp_float(params, "dp_cam_decel_end", 6.0)
+    self.autoNaviSpeedBumpDist = dp_float(params, "dp_cam_decel_bump_dist", 10.0)
+    self.autoNaviSpeedBumpSpeed = dp_float(params, "dp_cam_decel_bump_speed", 30.0)
+    self.autoNaviSpeedSafetyFactor = dp_float(params, "dp_cam_decel_safety_factor", 1.05)
 
   def recv(self):
     try:

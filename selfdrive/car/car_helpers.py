@@ -46,10 +46,17 @@ def get_startup_event(car_recognized, controller_available, fw_seen):
 
 
 def get_one_can(logcan):
+  # EON(BRUNCH): heartbeat breadcrumb. Without it a CAN-dead harness left
+  # controlsd blocked here with the stage file frozen at "waiting first CAN"
+  # and no way to tell "blocked" from "crashed" after the fact.
+  t_last = time.monotonic()
   while True:
     can = messaging.recv_one_retry(logcan)
     if len(can.can) > 0:
       return can
+    if time.monotonic() - t_last > 5.:
+      t_last = time.monotonic()
+      _stage("fp: CAN socket alive but ZERO can packets (harness/boardd?)...")
 
 
 def load_interfaces(brand_names):
@@ -235,13 +242,35 @@ def get_car(logcan, sendcan, experimental_long_allowed, num_pandas=1):
 
   CarInterface, CarController, CarState = interfaces[candidate]
   _stage("fp: get_params+ctor %r" % candidate)
-  CP = CarInterface.get_params(candidate, fingerprints, car_fw, experimental_long_allowed, docs=False)
-  CP.carVin = vin
-  CP.carFw = car_fw
-  CP.fingerprintSource = source
-  CP.fuzzyFingerprint = not exact_match
+  try:
+    CP = CarInterface.get_params(candidate, fingerprints, car_fw, experimental_long_allowed, docs=False)
+    CP.carVin = vin
+    CP.carFw = car_fw
+    CP.fingerprintSource = source
+    CP.fuzzyFingerprint = not exact_match
 
-  return CarInterface(CP, CarController, CarState), CP
+    return CarInterface(CP, CarController, CarState), CP
+  except Exception as e:
+    # EON(BRUNCH): a brand-specific get_params/ctor crash on the real car used
+    # to crash-loop controlsd forever ("waiting for controls to start", no
+    # usable UI). Persist the full traceback, then degrade to dashcam (mock)
+    # so the device stays usable and the UI shows "car not recognized".
+    import traceback as _tb
+    cloudlog.event("get_params/ctor crashed for candidate", candidate=candidate, error=True)
+    _stage("fp: get_params+ctor CRASHED for %r: %r -> mock" % (candidate, e))
+    try:
+      with open('/data/params/eon_controlsd_crash.txt', 'a') as _f:
+        _f.write("=== get_car CRASH %s for %r: %r ===\n%s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), candidate, e, _tb.format_exc()))
+    except Exception:
+      pass
+    candidate = "mock"
+    CarInterface, CarController, CarState = interfaces[candidate]
+    CP = CarInterface.get_params(candidate, fingerprints, car_fw, experimental_long_allowed, docs=False)
+    CP.carVin = vin
+    CP.carFw = car_fw
+    CP.fingerprintSource = source
+    CP.fuzzyFingerprint = not exact_match
+    return CarInterface(CP, CarController, CarState), CP
 
 def write_car_param(fingerprint="mock"):
   params = Params()

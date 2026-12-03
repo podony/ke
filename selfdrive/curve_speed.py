@@ -1,5 +1,5 @@
 from openpilot.common.conversions import Conversions as CV
-from openpilot.common.params import Params
+from openpilot.common.params import Params, dp_float
 
 MIN_CURVE_SPEED = 32. * CV.KPH_TO_MS  # ~32 kph floor, never decel below this
 CURV_FACTOR_DEFAULT = 0.98
@@ -31,14 +31,16 @@ class CurveDecelHelper:
 
   def __init__(self, params: Params):
     self.params = params
-    try:
-      self.factor = float(params.get("dp_curve_decel_curv_factor", encoding="utf-8") or CURV_FACTOR_DEFAULT)
-    except ValueError:
-      self.factor = CURV_FACTOR_DEFAULT
+    self.factor = dp_float(params, "dp_curve_decel_curv_factor", CURV_FACTOR_DEFAULT)
 
   @property
   def enabled(self):
-    return self.params.get_bool("dp_curve_decel")
+    # get_bool raises UnknownKeyName on a stale params_pyx.so; must never
+    # propagate into controlsd's step() loop.
+    try:
+      return self.params.get_bool("dp_curve_decel")
+    except Exception:
+      return False
 
   def get_speed_limit_kph(self, v_ego, curvatures):
     if not self.enabled:

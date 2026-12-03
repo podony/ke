@@ -11,7 +11,7 @@ import cereal.messaging as messaging
 from cereal import log
 from openpilot.selfdrive.hardware import EON
 
-from openpilot.common.params import Params
+from openpilot.common.params import Params, dp_int
 from openpilot.selfdrive.controls.lib.lane_planner import LanePlanner
 from openpilot.common.conversions import Conversions as CV
 
@@ -44,9 +44,12 @@ class LateralPlanner:
     self.LP = LanePlanner()
     # dp // mapd - for vision turn controller
     self._d_path_w_lines_xyz = np.zeros((TRAJECTORY_SIZE, 3))
-    self._dp_lat_lane_priority_mode_speed_based = int(self.params.get("dp_lat_lane_priority_mode_speed_based", encoding="utf-8")) if self._dp_lat_lane_priority_mode else 0
+    # dp_int: an empty/unknown param value used to raise here and crash-loop
+    # controlsd at init ("waiting for controls to start" forever). Defaults
+    # match manager_init's default_params.
+    self._dp_lat_lane_priority_mode_speed_based = dp_int(self.params, "dp_lat_lane_priority_mode_speed_based", 0) if self._dp_lat_lane_priority_mode else 0
     self.param_read_counter = 0
-    self._dp_lat_lane_change_assist_speed = int(self.params.get("dp_lat_lane_change_assist_speed", encoding="utf-8")) * CV.MPH_TO_MS
+    self._dp_lat_lane_change_assist_speed = dp_int(self.params, "dp_lat_lane_change_assist_speed", 20) * CV.MPH_TO_MS
 
     # Vehicle model parameters used to calculate lateral movement of car
     self.factor1 = CP.wheelbase - CP.centerToFront
@@ -83,7 +86,8 @@ class LateralPlanner:
     if self.param_read_counter % 50 == 0:
       self._dp_lat_lane_priority_mode = self.params.get_bool("dp_lat_lane_priority_mode")
       if self._dp_lat_lane_priority_mode:
-        self._dp_lat_lane_priority_mode_speed_based = int(self.params.get("dp_lat_lane_priority_mode_speed_based", encoding="utf-8"))
+        self._dp_lat_lane_priority_mode_speed_based = dp_int(self.params, "dp_lat_lane_priority_mode_speed_based",
+                                                             self._dp_lat_lane_priority_mode_speed_based)
     self.param_read_counter += 1
 
     # Parse model predictions

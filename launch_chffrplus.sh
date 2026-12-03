@@ -681,7 +681,23 @@ p = Params()
 for k in ['dp_car_list','dp_cam_decel','dp_cam_decel_mode','dp_cam_decel_start',
           'dp_cam_decel_end','dp_cam_decel_bump_dist','dp_cam_decel_bump_speed',
           'dp_curve_decel','dp_curve_decel_curv_factor',
-          'dp_cam_decel_safety_factor']:
+          'dp_cam_decel_safety_factor',
+          # every dp_ key a python process reads via Params: a stale .so
+          # missing ANY of these raises UnknownKeyName inside controlsd /
+          # planners / road_speed_limiter -> "waiting for controls" crash-loop
+          'dp_0813','dp_alka','dp_car_assigned','dp_car_dashcam_mode_removal',
+          'dp_device_auto_shutdown','dp_device_auto_shutdown_in',
+          'dp_device_disable_temp_check','dp_device_no_ir_ctrl','dp_fileserv',
+          'dp_lat_controller','dp_lat_lane_change_assist_speed',
+          'dp_lat_lane_priority_mode','dp_lat_lane_priority_mode_speed_based',
+          'dp_logging','dp_long_accel_btn','dp_long_accel_profile','dp_long_de2e',
+          'dp_long_missing_lead_warning','dp_long_personality_btn',
+          'dp_mapd','dp_mapd_vision_turn_control','dp_no_fan_ctrl','dp_no_gps_ctrl',
+          'dp_otisserv','dp_device_display_flight_panel','dp_ui_rainbow',
+          'dp_toyota_auto_lock','dp_toyota_auto_unlock','dp_toyota_enhanced_bsm',
+          'dp_toyota_sng','dp_toyota_zss','dp_vag_timebomb_bypass',
+          'dp_long_use_df_tune','dp_long_use_krkeegen_tune',
+          'dp_device_enable_comma_registration','dp_hkg_min_steer_speed_bypass']:
     assert p.check_key(k), 'MISSING: ' + k
 " ) >> "$BUILD_LOG" 2>&1; then
       echo "params_pyx.so failed verification - building" >> "$BUILD_LOG"

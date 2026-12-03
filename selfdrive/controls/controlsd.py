@@ -9,7 +9,7 @@ from cereal import car, log
 from openpilot.common.numpy_fast import clip
 from openpilot.common.realtime import config_realtime_process, Priority, Ratekeeper, DT_CTRL
 from openpilot.common.profiler import Profiler
-from openpilot.common.params import Params, put_nonblocking, put_bool_nonblocking
+from openpilot.common.params import Params, put_nonblocking, put_bool_nonblocking, dp_int
 import cereal.messaging as messaging
 from cereal.visionipc import VisionIpcClient, VisionStreamType
 from openpilot.common.conversions import Conversions as CV
@@ -20,8 +20,31 @@ from openpilot.selfdrive.boardd.boardd import can_list_to_can_capnp
 from openpilot.selfdrive.car.car_helpers import get_car, get_startup_event, get_one_can
 from openpilot.selfdrive.controls.lib.lateral_planner import CAMERA_OFFSET
 from openpilot.selfdrive.controls.lib.drive_helpers import VCruiseHelper, get_lag_adjusted_curvature
-from openpilot.selfdrive.road_speed_limiter import get_road_speed_limiter
-from openpilot.selfdrive.curve_speed import CurveDecelHelper
+
+# EON(BRUNCH): fork feature imports are wrapped. An import-time exception here
+# used to kill controlsd BEFORE main() ran -> no stage breadcrumb, no crash
+# dump (the handler lives in main), silent crash-loop, UI stuck on
+# "waiting for controls to start" forever. Now: feature disabled + evidence.
+try:
+  from openpilot.selfdrive.road_speed_limiter import get_road_speed_limiter
+except Exception as _e:
+  get_road_speed_limiter = None
+  try:
+    import traceback as _tb
+    with open('/data/params/eon_controlsd_crash.txt', 'a') as _f:
+      _f.write("=== controlsd IMPORT failure (road_speed_limiter): %r ===\n%s\n" % (_e, _tb.format_exc()))
+  except Exception:
+    pass
+try:
+  from openpilot.selfdrive.curve_speed import CurveDecelHelper
+except Exception as _e:
+  CurveDecelHelper = None
+  try:
+    import traceback as _tb
+    with open('/data/params/eon_controlsd_crash.txt', 'a') as _f:
+      _f.write("=== controlsd IMPORT failure (curve_speed): %r ===\n%s\n" % (_e, _tb.format_exc()))
+  except Exception:
+    pass
 from openpilot.selfdrive.controls.lib.latcontrol import LatControl, MIN_LATERAL_CONTROL_SPEED
 from openpilot.selfdrive.controls.lib.longcontrol import LongControl
 from openpilot.selfdrive.controls.lib.latcontrol_pid import LatControlPID
@@ -124,7 +147,13 @@ TESTING_CLOSET = "TESTING_CLOSET" in os.environ
 NOSENSOR = "NOSENSOR" in os.environ
 IGNORE_PROCESSES = {"loggerd", "encoderd", "statsd", "mapd", "gpxd"}
 
-NO_IR_CTRL = Params().get_bool("dp_device_no_ir_ctrl")
+# EON(BRUNCH): runs at IMPORT time (before main(), before any crash handler):
+# a stale params_pyx.so without this key raised UnknownKeyName and killed
+# controlsd with zero evidence. Degrade to False instead.
+try:
+  NO_IR_CTRL = Params().get_bool("dp_device_no_ir_ctrl")
+except Exception:
+  NO_IR_CTRL = False
 if NO_IR_CTRL:
   IGNORE_PROCESSES |= {'driverCameraState', 'driverMonitoringState'}
 
@@ -182,12 +211,12 @@ class Controls:
     self.dp_no_fan_ctrl = self.params.get_bool("dp_no_fan_ctrl")
     self.dp_0813 = self.params.get_bool("dp_0813")
     self.dp_cam_decel = self.params.get_bool("dp_cam_decel")
-    if self.dp_cam_decel:
+    if self.dp_cam_decel and get_road_speed_limiter is not None:
       self.road_speed_limiter = get_road_speed_limiter()
     else:
       self.road_speed_limiter = None
-    self.curve_decel = CurveDecelHelper(self.params)
-    _stage("init: params+limiter ok (cam_decel=%d)" % int(self.dp_cam_decel))
+    self.curve_decel = CurveDecelHelper(self.params) if CurveDecelHelper is not None else None
+    _stage("init: params+limiter ok (cam_decel=%d, curve_decel=%s)" % (int(self.dp_cam_decel), self.curve_decel is not None))
     self._dp_alka = self.params.get_bool("dp_alka")
     self._dp_alka_active = True
     self._dp_alka_trigger_count = 0
@@ -195,7 +224,10 @@ class Controls:
     self.dp_device_disable_temp_check = self.params.get_bool("dp_device_disable_temp_check")
     self._dp_vag_timebomb_bypass_counter = 0
     self._dp_vag_timebomb_bypass = self.params.get_bool("dp_vag_timebomb_bypass")
-    self._dp_lat_lane_change_assist_disabled = int(self.params.get("dp_lat_lane_change_assist_speed", encoding="utf-8")) == 0
+    # dp_int: empty/unknown param used to raise (None -> TypeError, unknown key
+    # -> UnknownKeyName) and crash-loop controlsd at init. Default 20 matches
+    # manager_init's default.
+    self._dp_lat_lane_change_assist_disabled = dp_int(self.params, "dp_lat_lane_change_assist_speed", 20) == 0
     self._dp_lat_lane_change_assist_disabled_active = False
     self._dp_long_missing_lead_warning = self.params.get_bool("dp_long_missing_lead_warning")
     self._dp_long_missing_lead_count = 0
@@ -671,7 +703,7 @@ class Controls:
         self.v_cruise_helper.v_cruise_kph = min(self.v_cruise_helper.v_cruise_kph, apply_speed)
 
     # curve auto-decel: cap set speed to a curve-appropriate speed (boltpilot port)
-    if self.enabled and self.v_cruise_helper.v_cruise_initialized:
+    if self.enabled and self.curve_decel is not None and self.v_cruise_helper.v_cruise_initialized:
       curve_limit = self.curve_decel.get_speed_limit_kph(CS.vEgoCluster, self.sm['lateralPlan'].curvatures)
       if curve_limit > 0:
         self.v_cruise_helper.v_cruise_kph = min(self.v_cruise_helper.v_cruise_kph, curve_limit)
@@ -1161,6 +1193,11 @@ def main(sm=None, pm=None, logcan=None):
     _crash_dump(e)
     raise
 
+
+# EON(BRUNCH): reaching this line proves the whole import chain survived.
+# If the stage file has NO "import: module loaded" line for a boot, controlsd
+# died in the import chain above (check eon_controlsd_crash.txt IMPORT lines).
+_stage("import: controlsd module loaded")
 
 if __name__ == "__main__":
   # manual run on device/PC: crash dump happens inside main()

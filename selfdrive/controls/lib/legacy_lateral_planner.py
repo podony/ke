@@ -9,7 +9,7 @@ from openpilot.selfdrive.controls.lib.lane_planner import LanePlanner, TRAJECTOR
 from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper
 import cereal.messaging as messaging
 from cereal import log
-from openpilot.common.params import Params
+from openpilot.common.params import Params, dp_int
 from openpilot.common.conversions import Conversions as CV
 
 STEER_RATE_COST = {
@@ -34,7 +34,7 @@ class LateralPlanner:
     self._dp_lat_lane_priority_mode = self.params.get_bool("dp_lat_lane_priority_mode")
     self._dp_lat_lane_priority_mode_active = False
     self._dp_lat_lane_priority_mode_active_prev = False
-    self._dp_lat_lane_change_assist_speed = int(self.params.get("dp_lat_lane_change_assist_speed", encoding="utf-8")) * CV.MPH_TO_MS
+    self._dp_lat_lane_change_assist_speed = dp_int(self.params, "dp_lat_lane_change_assist_speed", 20) * CV.MPH_TO_MS
 
     self.last_cloudlog_t = 0
     try:
