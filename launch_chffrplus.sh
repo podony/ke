@@ -31,7 +31,7 @@ function serve_eon_logs {
     while true; do
       for f in eon_ssh_diag.txt eon_apk_diag.txt eon_carlist_diag.txt \
                eon_controlsd_crash.txt eon_controlsd_stage.txt eon_manager_boot.log \
-               eon_diag_report.txt eon_libs_diag.txt eon_log_upload.txt eon_fan_boot.txt; do
+               eon_diag_report.txt eon_libs_diag.txt eon_log_upload.txt eon_boot_hw.txt; do
         [ -s "/data/params/$f" ] && cp -f "/data/params/$f" "$servedir/$f"
       done
       [ -s "$BASEDIR/eon_logs/summary.txt" ] && cp -f "$BASEDIR/eon_logs/summary.txt" "$servedir/summary.txt"
@@ -52,8 +52,8 @@ function eon_fan_max {
   for cand in python3 /data/data/com.termux/files/usr/bin/python3 /system/comma/usr/bin/python3; do
     command -v "$cand" >/dev/null 2>&1 && { PY="$cand"; break; }
   done
-  [ -z "$PY" ] && { echo "$(date) fan_max SKIPPED: no python3" >> /data/params/eon_fan_boot.txt; return 0; }
-  "$PY" - >> /data/params/eon_fan_boot.txt 2>&1 <<'PYEOF'
+  [ -z "$PY" ] && { echo "$(date) fan_max SKIPPED: no python3" >> /data/params/eon_boot_hw.txt; return 0; }
+  "$PY" - >> /data/params/eon_boot_hw.txt 2>&1 <<'PYEOF'
 import datetime
 try:
     from smbus2 import SMBus
@@ -70,6 +70,33 @@ try:
 except Exception as e:
     print(datetime.datetime.now(), "fan MAX FAILED:", repr(e))
 PYEOF
+}
+
+# EON: drop the cpufreq governors from the kernel default "performance"
+# (2026-12-10, user order after 95C on-road WITH the fan confirmed spinning at
+# MAX). Live-verified 2026-11-25: all 4 Krait cores sat at scaling_governor
+# =performance, i.e. pinned at max frequency 24/7 - the single biggest CPU
+# heat source found in the audit. "interactive" is the stock Android governor
+# on this SoC family: hysteresis-based, it jumps to max on load spikes, so
+# controlsd/pandad latency is what stock EON always had. Fall back to
+# "conservative" if the kernel lacks interactive; NEVER write a governor the
+# kernel does not list. Result is logged for post-boot verification.
+function eon_cpufreq_governor {
+  local gov=""
+  for cand in interactive conservative; do
+    if grep -qw "$cand" /sys/devices/system/cpu/cpu0/cpufreq/scaling_available_governors 2>/dev/null; then
+      gov="$cand"; break
+    fi
+  done
+  if [ -z "$gov" ]; then
+    echo "$(date) cpufreq governor SKIPPED: neither interactive nor conservative available ($(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_available_governors 2>/dev/null))" >> /data/params/eon_boot_hw.txt
+    return 0
+  fi
+  for cpu in /sys/devices/system/cpu/cpu[0-9]*; do
+    [ -f "$cpu/cpufreq/scaling_governor" ] || continue
+    echo "$gov" > "$cpu/cpufreq/scaling_governor" 2>/dev/null
+  done
+  echo "$(date) cpufreq governor -> $gov; now: $(for g in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do cat "$g" 2>/dev/null; done | tr '\n' ' ')" >> /data/params/eon_boot_hw.txt
 }
 
 # Onboarding gate guarantee (EON): thermald NEVER goes onroad unless
@@ -626,9 +653,10 @@ function launch {
   # fix openpilot symlink tree before anything imports python
   fix_openpilot_symlinks "$DIR"
 
-  # fan to MAX before ANY heavy boot work (params_pyx build etc. run minutes
-  # before thermald comes up) - see eon_fan_max()
+  # fan to MAX + governors off "performance" before ANY heavy boot work
+  # (params_pyx build etc. run minutes before thermald comes up)
   eon_fan_max
+  eon_cpufreq_governor
 
   # Pull time from panda
   $DIR/selfdrive/boardd/set_time.py
