@@ -31,7 +31,7 @@ function serve_eon_logs {
     while true; do
       for f in eon_ssh_diag.txt eon_apk_diag.txt eon_carlist_diag.txt \
                eon_controlsd_crash.txt eon_controlsd_stage.txt eon_manager_boot.log \
-               eon_diag_report.txt eon_libs_diag.txt eon_log_upload.txt; do
+               eon_diag_report.txt eon_libs_diag.txt eon_log_upload.txt eon_fan_boot.txt; do
         [ -s "/data/params/$f" ] && cp -f "/data/params/$f" "$servedir/$f"
       done
       [ -s "$BASEDIR/eon_logs/summary.txt" ] && cp -f "$BASEDIR/eon_logs/summary.txt" "$servedir/summary.txt"
@@ -39,6 +39,37 @@ function serve_eon_logs {
     done
   ) &
   ( cd "$servedir" && python3 -m http.server 8099 >/dev/null 2>&1 ) &
+}
+
+# EON: spin the phone's own fan to MAX at the very start of boot (2026-12-10,
+# user order "무조건 full 파워 쿨러"). thermald's EonFanController keeps the fan
+# at MAX forever, but it only comes up AFTER this whole launch chain (symlink
+# fix, params_pyx verify/minutes-long build, build.py) - the boot window was
+# uncooled. Best-effort here: fan chip 0x3d first, TUSB320 0x67 fallback
+# (same register values as EonFanController's MAX path). Never fails the boot.
+function eon_fan_max {
+  local PY=""
+  for cand in python3 /data/data/com.termux/files/usr/bin/python3 /system/comma/usr/bin/python3; do
+    command -v "$cand" >/dev/null 2>&1 && { PY="$cand"; break; }
+  done
+  [ -z "$PY" ] && { echo "$(date) fan_max SKIPPED: no python3" >> /data/params/eon_fan_boot.txt; return 0; }
+  "$PY" - >> /data/params/eon_fan_boot.txt 2>&1 <<'PYEOF'
+import datetime
+try:
+    from smbus2 import SMBus
+    bus = SMBus(7, force=True)
+    try:
+        bus.write_i2c_block_data(0x3d, 0, [0x13])    # fan chip, val=3 -> MAX
+        via = "0x3d"
+    except OSError:
+        bus.write_i2c_block_data(0x67, 0xa, [0x20])  # TUSB320 fallback, MAX
+        bus.write_i2c_block_data(0x67, 0x8, [0x80])
+        via = "0x67"
+    bus.close()
+    print(datetime.datetime.now(), "fan MAX via", via)
+except Exception as e:
+    print(datetime.datetime.now(), "fan MAX FAILED:", repr(e))
+PYEOF
 }
 
 # Onboarding gate guarantee (EON): thermald NEVER goes onroad unless
@@ -594,6 +625,10 @@ function launch {
 
   # fix openpilot symlink tree before anything imports python
   fix_openpilot_symlinks "$DIR"
+
+  # fan to MAX before ANY heavy boot work (params_pyx build etc. run minutes
+  # before thermald comes up) - see eon_fan_max()
+  eon_fan_max
 
   # Pull time from panda
   $DIR/selfdrive/boardd/set_time.py

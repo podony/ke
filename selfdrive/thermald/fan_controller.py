@@ -42,15 +42,21 @@ class TiciFanController(BaseFanController):
     return fan_pwr_out
 
 class EonFanController(BaseFanController):
-  # POLICY (2026-11-26, user order): the EON fan runs ALWAYS at MAX.
+  # POLICY (2026-11-26, user order; hardened 2026-12-10): the EON fan runs
+  # ALWAYS at MAX, UNCONDITIONALLY.
   # The temp/load band policy is removed on purpose. On this device the
   # thermal zones thermald reads (thermal_config: cpu 10/12, gpu16, pm8994_tz)
   # DO NOT EXIST and read 0, so any temp-driven policy computes speed 0 and
   # actively writes "fan off" to the chip - the fan stopped while the device
   # overheated. Fan control was disabled in this fork for a reason; the only
   # safe software policy here is hard-wired MAX with periodic re-assert.
+  # 2026-12-10: the old permanent-fail latch (one transient bus error at boot
+  # = fan dead forever) is GONE. Failed writes are retried on the REASSERT_S
+  # cadence forever, and the SMBus open itself is inside the try so a busy
+  # /dev/i2c-7 can never crash thermald or silence the fan.
   FAN_SPEED_MAX = 65535
-  # Re-write MAX every 10 s in case the chip state is lost (thermald loop = 0.5 s)
+  # Re-write MAX every 10 s in case the chip state is lost (thermald loop = 0.5 s).
+  # Also the RETRY cadence after a failed write - never once per loop.
   REASSERT_S = 10.0
 
   def __init__(self) -> None:
@@ -58,9 +64,11 @@ class EonFanController(BaseFanController):
     self.is_oneplus = os.path.isfile('/ONEPLUS')
     cloudlog.info("Setting up EON fan handler (always-MAX policy)")
 
-    self.fan_speed = -1
-    self.i2c_failed = False
-    self.last_write = 0.0
+    # 0 (not -1): update() returns this and deviceState.fanSpeedPercentDesired
+    # is UInt16 - a negative value would throw inside pycapnp and crash thermald.
+    self.fan_speed = 0
+    self.i2c_fail_count = 0
+    self.last_attempt = 0.0
     self.setup_eon_fan()
     # spin the fan up immediately, don't wait for the first update()
     self.set_eon_fan(self.FAN_SPEED_MAX)
@@ -75,44 +83,48 @@ class EonFanController(BaseFanController):
       bus.write_byte_data(0x21, 0x04, 0x4)   # manual override source
 
   def set_eon_fan(self, speed: int) -> None:
-    if self.i2c_failed:
-      return
+    # Attempt stamp at ENTRY (success or failure): update() gates on this, so
+    # a failing bus retries at 1/REASSERT_S Hz, never once per 0.5 s loop.
+    self.last_attempt = time.monotonic()
     # FIXME: this is such an ugly hack to get the right index
     val = speed // 16384
 
-    bus = SMBus(7, force=True)
-    if self.is_oneplus:
-      bus.write_byte_data(0x21, 0x04, 0x2)
-      bus.write_byte_data(0x21, 0x03, (val*2)+1)
-      bus.write_byte_data(0x21, 0x04, 0x4)
-    else:
+    try:
+      bus = SMBus(7, force=True)
       try:
-        i = [0x1, 0x3 | 0, 0x3 | 0x08, 0x3 | 0x10][val]
-        bus.write_i2c_block_data(0x3d, 0, [i])
-      except OSError:
-        # tusb320
-        try:
-          if val == 0:
-            bus.write_i2c_block_data(0x67, 0xa, [0])
-          else:
-            bus.write_i2c_block_data(0x67, 0xa, [0x20])
-            bus.write_i2c_block_data(0x67, 0x8, [(val - 1) << 6])
-        except OSError:
-          # no fan controller chip on the bus: never crash thermald over the
-          # fan, log once and leave the speed unchanged
-          bus.close()
-          if not self.i2c_failed:
-            self.i2c_failed = True
-            cloudlog.exception("EON fan I2C write failed - fan control disabled")
-          return
-    bus.close()
-    self.fan_speed = speed
-    self.last_write = time.monotonic()
+        if self.is_oneplus:
+          bus.write_byte_data(0x21, 0x04, 0x2)
+          bus.write_byte_data(0x21, 0x03, (val*2)+1)
+          bus.write_byte_data(0x21, 0x04, 0x4)
+        else:
+          try:
+            i = [0x1, 0x3 | 0, 0x3 | 0x08, 0x3 | 0x10][val]
+            bus.write_i2c_block_data(0x3d, 0, [i])
+          except OSError:
+            # tusb320
+            if val == 0:
+              bus.write_i2c_block_data(0x67, 0xa, [0])
+            else:
+              bus.write_i2c_block_data(0x67, 0xa, [0x20])
+              bus.write_i2c_block_data(0x67, 0x8, [(val - 1) << 6])
+      finally:
+        bus.close()
+      if self.i2c_fail_count:
+        cloudlog.info(f"EON fan I2C recovered after {self.i2c_fail_count} failed attempts")
+        self.i2c_fail_count = 0
+      self.fan_speed = speed
+    except OSError:
+      # no fan controller chip answering on the bus (or /dev/i2c-7 busy):
+      # never crash thermald over the fan, log with backoff, keep retrying
+      self.i2c_fail_count += 1
+      if self.i2c_fail_count == 1 or self.i2c_fail_count % 60 == 0:
+        cloudlog.exception(f"EON fan I2C write failed (attempt {self.i2c_fail_count}) - "
+                           f"retrying every {self.REASSERT_S:.0f}s")
 
   def update(self, max_cpu_temp: float, ignition: bool) -> int:
     # ALWAYS MAX, temp and ignition deliberately ignored (see class comment).
-    # Re-assert periodically in case the chip state is lost.
-    if self.fan_speed != self.FAN_SPEED_MAX or (time.monotonic() - self.last_write) > self.REASSERT_S:
+    # Re-assert (and retry failed writes) on the REASSERT_S cadence only.
+    if (time.monotonic() - self.last_attempt) > self.REASSERT_S:
       self.set_eon_fan(self.FAN_SPEED_MAX)
     return self.fan_speed
 
